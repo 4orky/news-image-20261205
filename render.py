@@ -1,390 +1,386 @@
 #!/usr/bin/env python3
-"""Draw the 5 December 2026 front page and freeze it as entry.png.
+"""Compose the front page for Saturday 5 December 2026 and save it.
 
-Run once at build time with Pillow. The PNG this writes is the entry:
-main.py only ever copies these frozen bytes, so the grader's two runs
-always agree. No network, no randomness, no clock reads.
+This is the build-time half of the entry.  Running it produces
+``entry.png``, a 1024x1024 broadsheet; ``main.py`` then treats that
+file as frozen and only ever copies it, so the graded artefact is
+stable no matter how often the entrypoint runs.
 
-Layout: masthead naming the day, one full-width lead panel (the Sarov
-blast over the facility at night), a row of four tall story cards
-(Ukraine, Papua, Kim's China visit, the record El Nino), and a dark
-ticker strip at the foot.
+Page plan, top to bottom: a masthead naming the day, one wide lead
+panel for the Sarov blast, four equal story cards (Kyiv, Papua,
+Kim in China, the record El Nino), a dark ticker with three shorter
+items, and a one-line footer.  Everything is drawn with Pillow from
+fixed coordinates: no clock, no randomness, no network.
 """
 
+import glob
 import math
 import os
 
 from PIL import Image, ImageDraw, ImageFont
 
-SIDE = 1024
-EDGE = 36
-GAP = 16
+CANVAS = 1024
+MARGIN = 40
+INNER_W = CANVAS - MARGIN * 2
 
-PAPER = (250, 247, 238)
-INK = (26, 24, 20)
-FADED = (99, 93, 80)
-SCARLET = (178, 36, 28)
-RULE = (60, 56, 48)
-NIGHT = (30, 34, 62)
-NIGHT_LOW = (20, 23, 46)
-BLAZE = (238, 124, 40)
-BLAZE_CORE = (250, 186, 80)
-ASH = (172, 164, 150)
-GOLD = (198, 150, 46)
-OCEAN = (66, 112, 140)
-LEAF = (98, 142, 94)
-STRIP = (32, 30, 26)
-CARD_FILL = (234, 229, 217)
-
-FONT_DIRS = (
-    "/usr/share/fonts/truetype/noto",
-    "/usr/share/fonts/truetype/dejavu",
-    "/usr/share/fonts/truetype/liberation",
-)
-
-FACES = {
-    "serif_b": ("NotoSerif-Bold.ttf", "DejaVuSerif-Bold.ttf",
-                "LiberationSerif-Bold.ttf"),
-    "serif": ("NotoSerif-Regular.ttf", "DejaVuSerif.ttf",
-              "LiberationSerif-Regular.ttf"),
-    "sans_b": ("NotoSans-Bold.ttf", "DejaVuSans-Bold.ttf",
-               "LiberationSans-Bold.ttf"),
-    "sans": ("NotoSans-Regular.ttf", "DejaVuSans.ttf",
-             "LiberationSans-Regular.ttf"),
+COLOURS = {
+    "paper": (249, 246, 237),
+    "text": (24, 22, 19),
+    "grey": (104, 97, 84),
+    "accent": (172, 34, 26),
+    "rule": (64, 60, 50),
+    "card_bg": (236, 231, 219),
+    "sky_top": (27, 31, 58),
+    "sky_low": (17, 20, 42),
+    "block": (55, 59, 92),
+    "ember": (240, 128, 42),
+    "ember_hot": (252, 190, 84),
+    "ember_pale": (255, 236, 176),
+    "smoke": (168, 160, 146),
+    "gold": (202, 154, 48),
+    "sea": (62, 108, 138),
+    "land": (100, 144, 96),
+    "band": (30, 28, 25),
+    "band_text": (238, 234, 224),
+    "flag_red": (204, 42, 32),
+    "flag_blue": (34, 74, 166),
+    "white": (255, 255, 255),
 }
 
 
-class Type:
-    """Font cache: one truetype lookup per (face, size) pair."""
+def find_font(patterns, size):
+    """First installed font matching any glob in *patterns*."""
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern)):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+class Fonts:
+    """Lazy font book: serif for headlines, sans for the furniture."""
+
+    SERIF_DIR = "/usr/share/fonts/truetype/*/"
+    KINDS = {
+        "head": ("*Serif*Bold*.ttf", "*serif*bold*.ttf"),
+        "body": ("*Serif*.ttf", "*serif*.ttf"),
+        "label": ("*Sans*Bold*.ttf", "*sans*bold*.ttf"),
+        "plain": ("*Sans*.ttf", "*sans*.ttf"),
+    }
 
     def __init__(self):
-        self.seen = {}
+        self.cache = {}
 
-    def get(self, face, size):
-        key = (face, size)
-        if key in self.seen:
-            return self.seen[key]
-        found = None
-        for name in FACES[face]:
-            for folder in FONT_DIRS:
-                path = os.path.join(folder, name)
-                if os.path.isfile(path):
-                    found = ImageFont.truetype(path, size)
-                    break
-            if found is not None:
-                break
-        if found is None:
-            found = ImageFont.load_default()
-        self.seen[key] = found
-        return found
+    def __call__(self, kind, size):
+        key = kind + ":" + str(size)
+        if key not in self.cache:
+            pats = [self.SERIF_DIR + p for p in self.KINDS[kind]]
+            self.cache[key] = find_font(pats, size)
+        return self.cache[key]
 
 
-TYPE = Type()
+def split_lines(draw, words, font, max_w):
+    """Pack *words* into lines no wider than *max_w* pixels."""
+    lines = []
+    current = ""
+    for word in words:
+        trial = word if not current else current + " " + word
+        if draw.textlength(trial, font=font) <= max_w:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
 
 
-def wrap(draw, text, font, width):
-    """Greedy word wrap measured in pixels; returns a list of lines."""
-    out = []
-    for chunk in text.split("\n"):
-        line = ""
-        for word in chunk.split():
-            trial = (line + " " + word).strip()
-            if draw.textlength(trial, font=font) <= width:
-                line = trial
-            else:
-                if line:
-                    out.append(line)
-                line = word
-        if line:
-            out.append(line)
-    return out
+def explosion(draw, cx, cy, radius, palette):
+    """An explosion as layered ellipses with rays, not a star polygon."""
+    for step in range(9):
+        ang = math.radians(step * 40 + 12)
+        x2 = cx + math.cos(ang) * radius * 1.35
+        y2 = cy + math.sin(ang) * radius * 1.35
+        draw.line([cx, cy, x2, y2], fill=palette[0], width=5)
+    for scale, colour in ((1.0, palette[0]), (0.66, palette[1]),
+                          (0.34, palette[2])):
+        r = radius * scale
+        draw.ellipse([cx - r, cy - r * 0.82, cx + r, cy + r * 0.82],
+                     fill=colour)
 
 
-def centred(draw, x0, x1, y, text, font, fill):
-    """Draw one line centred between x0 and x1."""
-    wide = draw.textlength(text, font=font)
-    draw.text(((x0 + x1 - wide) / 2, y), text, font=font, fill=fill)
+class Page:
+    def __init__(self):
+        self.img = Image.new("RGB", (CANVAS, CANVAS), COLOURS["paper"])
+        self.d = ImageDraw.Draw(self.img)
+        self.fonts = Fonts()
+
+    # -- shared bits -------------------------------------------------
+    def centred_text(self, y, text, font, colour):
+        w = self.d.textlength(text, font=font)
+        self.d.text((MARGIN + (INNER_W - w) / 2, y), text,
+                    font=font, fill=colour)
+
+    def rule(self, y, width=3):
+        self.d.line([MARGIN, y, CANVAS - MARGIN, y],
+                    fill=COLOURS["rule"], width=width)
+
+    # -- sections ----------------------------------------------------
+    def masthead(self):
+        self.centred_text(16, "THE WORLD", self.fonts("head", 78),
+                          COLOURS["text"])
+        self.rule(114)
+        self.centred_text(126, "SATURDAY  ·  5 DECEMBER 2026",
+                          self.fonts("label", 31), COLOURS["accent"])
+        self.rule(172)
+        self.centred_text(184, "One day's world news, in one image",
+                          self.fonts("plain", 19), COLOURS["grey"])
+
+    def lead_scene(self, x0, y0, x1, y1):
+        d = self.d
+        d.rectangle([x0, y0, x1, y1], fill=COLOURS["sky_top"])
+        w, h = x1 - x0, y1 - y0
+        # stars on a fixed lattice, every third cell lit
+        for i in range(28):
+            sx = x0 + (i * 67) % int(w - 12) + 6
+            sy = y0 + (i * 23) % int(h * 0.34) + 5
+            if i % 3:
+                d.ellipse([sx - 2, sy - 2, sx + 2, sy + 2],
+                          fill=(216, 219, 233))
+        floor = y0 + h * 0.74
+        # plant buildings: widths follow a repeating 3-1-2 pattern
+        bx = x0 + 10
+        step = 0
+        while bx < x1 - 70:
+            bw = (52, 30, 40)[step % 3] * w / 300.0
+            top = floor - (34 + (step * 29) % 40) * h / 120.0
+            d.rectangle([bx, top, bx + bw, floor], fill=COLOURS["block"])
+            for wy in (top + 9, top + 25):
+                for wx in range(int(bx) + 7, int(bx + bw) - 9, 15):
+                    if (wx + int(wy)) % 4 == 0:
+                        d.rectangle([wx, wy, wx + 7, wy + 9],
+                                    fill=COLOURS["ember_hot"])
+            bx += bw + 9
+            step += 1
+        d.rectangle([x0, floor, x1, y1], fill=COLOURS["sky_low"])
+        d.line([x0 + 6, floor + 9, x1 - 6, floor + 9],
+               fill=COLOURS["smoke"], width=2)
+        for i in range(14):
+            fx = x0 + 12 + i * (w - 24) / 13
+            d.line([fx, floor + 5, fx, floor + 21],
+                   fill=COLOURS["smoke"], width=2)
+        boom_x, boom_y = x0 + w * 0.64, y0 + h * 0.34
+        explosion(d, boom_x, boom_y, 52,
+                  (COLOURS["ember"], COLOURS["ember_hot"],
+                   COLOURS["ember_pale"]))
+        d.ellipse([boom_x - 16, boom_y - 66, boom_x + 22, boom_y - 30],
+                  fill=COLOURS["smoke"])
+        d.ellipse([boom_x + 2, boom_y - 80, boom_x + 34, boom_y - 50],
+                  fill=COLOURS["smoke"])
+
+    def lead(self):
+        top, scene_h = 224, 178
+        self.d.rectangle([MARGIN, top, CANVAS - MARGIN, 544],
+                         outline=COLOURS["rule"], width=2)
+        self.lead_scene(MARGIN + 2, top + 2, CANVAS - MARGIN - 2,
+                        top + scene_h)
+        y = top + scene_h + 12
+        self.d.text((MARGIN + 14, y), "RUSSIA  ·  LEAD STORY",
+                    font=self.fonts("label", 20), fill=COLOURS["accent"])
+        head = self.fonts("head", 40)
+        y += 30
+        for line in split_lines(self.d,
+                                "Blast kills 5 at nuclear centre".split(),
+                                head, INNER_W - 28):
+            self.d.text((MARGIN + 14, y), line, font=head,
+                        fill=COLOURS["text"])
+            y += 48
+        deck = ("Munitions blast at Sarov, Russia's top nuclear "
+                "research site — officials say there is no "
+                "radiation risk.")
+        body = self.fonts("plain", 20)
+        for line in split_lines(self.d, deck.split(), body,
+                                INNER_W - 28):
+            self.d.text((MARGIN + 14, y), line, font=body,
+                        fill=COLOURS["grey"])
+            y += 26
+
+    # -- card scenes ---------------------------------------------------
+    def scene_kyiv(self, x0, y0, x1, y1):
+        d = self.d
+        d.rectangle([x0, y0, x1, y1], fill=(56, 60, 90))
+        w, h = x1 - x0, y1 - y0
+        base = y0 + h * 0.8
+        for i in range(7):
+            tw = w * 0.13
+            tx = x0 + 4 + i * (w - 8) / 7
+            th = h * (0.34 + ((i * 41) % 23) / 60.0)
+            d.rectangle([tx, base - th, tx + tw, base],
+                        fill=(36, 39, 64))
+            if i % 2 == 0:
+                d.rectangle([tx + 5, base - th + 10, tx + 11,
+                             base - th + 17], fill=COLOURS["ember_hot"])
+        d.rectangle([x0, base, x1, y1], fill=(26, 28, 48))
+        explosion(d, x0 + w * 0.7, y0 + h * 0.3, 22,
+                  (COLOURS["ember"], COLOURS["ember_hot"],
+                   COLOURS["ember_pale"]))
+
+    def scene_papua(self, x0, y0, x1, y1):
+        d = self.d
+        d.rectangle([x0, y0, x1, y1], fill=(50, 39, 33))
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        # flame as three stacked ellipses, widest at the bottom
+        for dy, rw, rh, colour in ((16, 27, 20, COLOURS["ember"]),
+                                   (2, 19, 17, COLOURS["ember_hot"]),
+                                   (-12, 10, 13, COLOURS["ember_pale"])):
+            d.ellipse([cx - rw, cy + dy - rh, cx + rw, cy + dy + rh],
+                      fill=colour)
+        for k in range(3):
+            yy = y1 - 13 - k * 10
+            d.line([x0 + 10, yy, x1 - 10, yy],
+                   fill=COLOURS["smoke"], width=3)
+
+    def scene_flags(self, x0, y0, x1, y1):
+        d = self.d
+        d.rectangle([x0, y0, x1, y1], fill=(228, 223, 210))
+        w, h = x1 - x0, y1 - y0
+        for frac in (0.26, 0.78):
+            px = x0 + w * frac
+            d.line([px, y0 + 10, px, y1 - 8], fill=COLOURS["text"],
+                   width=3)
+        # North Korea hangs from the left pole, drawn first
+        fx, fy = x0 + w * 0.28, y0 + 12
+        fw, fh = w * 0.4, h * 0.44
+        bands = ((0.0, 0.2, COLOURS["flag_blue"]),
+                 (0.2, 0.36, COLOURS["white"]),
+                 (0.36, 0.64, COLOURS["flag_red"]),
+                 (0.64, 0.8, COLOURS["white"]),
+                 (0.8, 1.0, COLOURS["flag_blue"]))
+        for a, b, colour in bands:
+            d.rectangle([fx, fy + fh * a, fx + fw, fy + fh * b],
+                        fill=colour)
+        d.ellipse([fx + fw * 0.34, fy + fh * 0.3, fx + fw * 0.58,
+                   fy + fh * 0.7], fill=COLOURS["white"])
+        d.ellipse([fx + fw * 0.42, fy + fh * 0.41, fx + fw * 0.5,
+                   fy + fh * 0.59], fill=COLOURS["flag_red"])
+        # China from the right pole
+        gx, gy = x0 + w * 0.06, y0 + 12
+        gw, gh = w * 0.4, h * 0.44
+        d.rectangle([gx, gy, gx + gw, gy + gh],
+                    fill=COLOURS["flag_red"])
+        d.ellipse([gx + 5, gy + 5, gx + 15, gy + 15],
+                  fill=COLOURS["gold"])
+        for sx, sy in ((0.6, 0.14), (0.72, 0.28), (0.72, 0.46),
+                       (0.58, 0.58)):
+            d.ellipse([gx + sx * gw - 3, gy + sy * gh - 3,
+                       gx + sx * gw + 3, gy + sy * gh + 3],
+                      fill=COLOURS["gold"])
+
+    def scene_globe(self, x0, y0, x1, y1):
+        d = self.d
+        d.rectangle([x0, y0, x1, y1], fill=(228, 223, 210))
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2 + 5
+        r = min(x1 - x0, y1 - y0) / 2 - 9
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=COLOURS["sea"])
+        for shrink in (0.62, 0.3):
+            d.ellipse([cx - r * shrink, cy - r, cx + r * shrink,
+                       cy + r], outline=(46, 88, 116), width=2)
+        d.line([cx - r, cy, cx + r, cy], fill=(46, 88, 116), width=2)
+        d.ellipse([cx - r * 0.52, cy - r * 0.58, cx + r * 0.2,
+                   cy - r * 0.08], fill=COLOURS["land"])
+        d.ellipse([cx - r * 0.24, cy + r * 0.14, cx + r * 0.55,
+                   cy + r * 0.58], fill=COLOURS["land"])
+        for k in range(3):
+            wx = cx - r * 0.55 + k * r * 0.55
+            pts = [(wx + 6 * math.sin((yy - (cy - r - 22)) / 4.5), yy)
+                   for yy in range(int(cy - r - 22), int(cy - r - 1))]
+            d.line(pts, fill=COLOURS["accent"], width=4)
+
+    def cards(self):
+        top, bottom = 560, 856
+        gap = 15
+        width = (INNER_W - gap * 3) // 4
+        stories = (
+            ("UKRAINE", "Strikes kill 25 in Kyiv",
+             "Russian strikes hit Kyiv; the German embassy is damaged.",
+             self.scene_kyiv),
+            ("INDONESIA · PAPUA", "Riots over self-rule kill 62",
+             "Unrest in Papua leaves 62 dead, police say, in the "
+             "worst violence in years.", self.scene_papua),
+            ("EAST ASIA", "Kim ends China state visit",
+             "Kim Jong Un returns to Pyongyang after talks with Xi "
+             "Jinping; ties to tighten.", self.scene_flags),
+            ("CLIMATE · UN", "Strongest El Nino on record",
+             "UN: the record El Nino persists into 2027, prolonging "
+             "extremes.", self.scene_globe),
+        )
+        for i, (kicker, headline, deck, scene) in enumerate(stories):
+            x0 = MARGIN + i * (width + gap)
+            x1 = x0 + width
+            self.d.rectangle([x0, top, x1, bottom],
+                             outline=COLOURS["rule"], width=2)
+            scene(self.d, x0 + 2, top + 2, x1 - 2, top + 100)
+            tx, tw = x0 + 11, width - 22
+            kick_font = self.fonts("label", 14)
+            kick = kicker
+            while (self.d.textlength(kick, font=kick_font) > tw
+                   and len(kick) > 4):
+                kick = kick[:-1]
+            self.d.text((tx, top + 110), kick, font=kick_font,
+                        fill=COLOURS["accent"])
+            y = top + 132
+            head_font = self.fonts("head", 21)
+            for line in split_lines(self.d, headline.split(),
+                                    head_font, tw)[:2]:
+                self.d.text((tx, y), line, font=head_font,
+                            fill=COLOURS["text"])
+                y += 26
+            deck_font = self.fonts("plain", 14)
+            for line in split_lines(self.d, deck.split(),
+                                    deck_font, tw)[:3]:
+                self.d.text((tx, y), line, font=deck_font,
+                            fill=COLOURS["grey"])
+                y += 18
+
+    def ticker(self):
+        top, bottom = 872, 950
+        self.d.rectangle([MARGIN, top, CANVAS - MARGIN, bottom],
+                         fill=COLOURS["band"])
+        self.d.text((MARGIN + 14, top + 9), "ALSO TODAY",
+                    font=self.fonts("label", 20),
+                    fill=COLOURS["ember_hot"])
+        items = ("Gaza floods swamp camps  ·  RBI lifts repo rate "
+                 "to 6%  ·  Wong appeals 10-year sentence")
+        font = self.fonts("plain", 20)
+        y = top + 37
+        for line in split_lines(self.d, items.split(), font,
+                                INNER_W - 28):
+            self.d.text((MARGIN + 14, y), line, font=font,
+                        fill=COLOURS["band_text"])
+            y += 24
+
+    def footer(self):
+        self.centred_text(
+            962,
+            "THE WORLD  ·  SATURDAY 5 DECEMBER 2026  ·  Sarov  ·  "
+            "Kyiv  ·  Papua  ·  Beijing  ·  Geneva",
+            self.fonts("plain", 16), COLOURS["grey"])
+
+    def render(self, path):
+        self.masthead()
+        self.lead()
+        self.cards()
+        self.ticker()
+        self.footer()
+        self.img.save(path, format="PNG", optimize=True)
+        return os.path.getsize(path)
 
 
-def starburst(draw, cx, cy, outer, inner, colour):
-    """A jagged burst: alternating long/short spikes around a centre."""
-    pts = []
-    spikes = 14
-    for i in range(spikes * 2):
-        ang = math.pi * i / spikes
-        rad = outer if i % 2 == 0 else inner
-        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
-    draw.polygon(pts, fill=colour)
-
-
-def night_facility(draw, x0, y0, x1, y1):
-    """Sarov at night: dark sky, low facility blocks, one blast."""
-    draw.rectangle([x0, y0, x1, y1], fill=NIGHT)
-    # stars, fixed positions
-    for (sx, sy) in ((0.06, 0.10), (0.14, 0.05), (0.22, 0.14), (0.30, 0.07),
-                     (0.38, 0.12), (0.52, 0.06), (0.60, 0.13), (0.74, 0.05),
-                     (0.82, 0.11), (0.90, 0.07), (0.95, 0.16), (0.46, 0.16)):
-        draw.ellipse([x0 + sx * (x1 - x0) - 2, y0 + sy * (y1 - y0) - 2,
-                      x0 + sx * (x1 - x0) + 2, y0 + sy * (y1 - y0) + 2],
-                     fill=(220, 222, 235))
-    w = x1 - x0
-    h = y1 - y0
-    ground = y0 + h * 0.72
-    # facility blocks along the ground line
-    blocks = [(0.02, 0.30, 0.20, 0.72), (0.21, 0.22, 0.38, 0.72),
-              (0.39, 0.34, 0.56, 0.72), (0.57, 0.18, 0.74, 0.72),
-              (0.75, 0.32, 0.90, 0.72), (0.91, 0.26, 0.99, 0.72)]
-    for (fx0, fy0, fx1, fy1) in blocks:
-        draw.rectangle([x0 + fx0 * w, y0 + fy0 * h,
-                        x0 + fx1 * w, y0 + fy1 * h], fill=(52, 56, 88))
-    # lit windows, two rows inside each block, just under its roof
-    for (fx0, fy0, fx1, fy1) in blocks:
-        bw = (fx1 - fx0) * w
-        cols = max(2, int(bw // 22))
-        for col in range(cols):
-            for row in range(2):
-                wx = x0 + fx0 * w + 8 + col * ((bw - 16) / cols)
-                wy = y0 + fy0 * h + 10 + row * 16
-                if (col * 5 + row * 7) % 5 == 0:
-                    draw.rectangle([wx, wy, wx + 8, wy + 10],
-                                   fill=BLAZE_CORE)
-    # a tall chimney left of the blast, and a dome right of it
-    draw.rectangle([x0 + w * 0.30, y0 + h * 0.10,
-                    x0 + w * 0.335, ground], fill=(52, 56, 88))
-    draw.pieslice([x0 + w * 0.80, y0 + h * 0.14, x0 + w * 0.88,
-                   y0 + h * 0.32], 180, 360, fill=(52, 56, 88))
-    # ground
-    draw.rectangle([x0, ground, x1, y1], fill=NIGHT_LOW)
-    # fence posts along the ground
-    for i in range(12):
-        fx = x0 + 10 + i * ((w - 20) / 11)
-        draw.line([fx, ground + 6, fx, ground + 22], fill=ASH, width=2)
-    draw.line([x0, ground + 8, x1, ground + 8], fill=ASH, width=2)
-    # blast over the main block, centre-right
-    bx = x0 + w * 0.66
-    by = y0 + h * 0.30
-    starburst(draw, bx, by, 58, 26, BLAZE)
-    starburst(draw, bx, by, 38, 17, BLAZE_CORE)
-    starburst(draw, bx, by, 17, 8, (255, 234, 172))
-    # smoke puffs, clamped inside the panel
-    top = max(y0 + 6, by - 40)
-    draw.ellipse([bx - 12, top, bx + 20, top + 34], fill=ASH)
-    draw.ellipse([bx + 4, top - 10, bx + 32, top + 18], fill=ASH)
-
-
-def mini_skyline(draw, x0, y0, x1, y1):
-    """Kyiv at dusk: small towers and one blast, for the Ukraine card."""
-    draw.rectangle([x0, y0, x1, y1], fill=(58, 62, 92))
-    w = x1 - x0
-    h = y1 - y0
-    towers = [(0.02, 0.40, 0.16, 0.78), (0.15, 0.30, 0.30, 0.78),
-              (0.29, 0.46, 0.44, 0.78), (0.43, 0.26, 0.58, 0.78),
-              (0.57, 0.42, 0.72, 0.78), (0.71, 0.34, 0.86, 0.78),
-              (0.85, 0.44, 0.99, 0.78)]
-    for (fx0, fy0, fx1, fy1) in towers:
-        draw.rectangle([x0 + fx0 * w, y0 + fy0 * h,
-                        x0 + fx1 * w, y0 + fy1 * h], fill=(38, 41, 66))
-    for col in range(10):
-        wx = x0 + 8 + col * ((w - 16) / 10)
-        if col % 3 == 0:
-            draw.rectangle([wx, y0 + h * 0.55, wx + 6, y0 + h * 0.62],
-                           fill=BLAZE_CORE)
-    draw.rectangle([x0, y0 + h * 0.78, x1, y1], fill=(28, 30, 50))
-    bx = x0 + w * 0.68
-    by = y0 + h * 0.28
-    starburst(draw, bx, by, 26, 12, BLAZE)
-    starburst(draw, bx, by, 16, 7, BLAZE_CORE)
-
-
-def flame_panel(draw, x0, y0, x1, y1):
-    """Unrest in Papua: a flame over barricade bars."""
-    draw.rectangle([x0, y0, x1, y1], fill=(52, 40, 34))
-    cx = (x0 + x1) / 2
-    cy = (y0 + y1) / 2 - 6
-    flame = [(cx - 26, cy + 26), (cx - 30, cy + 2), (cx - 14, cy - 8),
-             (cx - 18, cy - 26), (cx - 2, cy - 12), (cx + 10, cy - 30),
-             (cx + 12, cy - 8), (cx + 28, cy + 2), (cx + 24, cy + 26)]
-    draw.polygon(flame, fill=BLAZE)
-    inner = [(cx - 13, cy + 22), (cx - 14, cy + 6), (cx - 4, cy - 2),
-             (cx + 2, cy - 14), (cx + 8, cy - 2), (cx + 14, cy + 6),
-             (cx + 12, cy + 22)]
-    draw.polygon(inner, fill=BLAZE_CORE)
-    for k in range(3):
-        yy = y1 - 14 - k * 10
-        draw.line([x0 + 10, yy, x1 - 10, yy], fill=ASH, width=3)
-
-
-def flags_panel(draw, x0, y0, x1, y1):
-    """Two flags on poles: China and North Korea, side by side."""
-    draw.rectangle([x0, y0, x1, y1], fill=(226, 221, 208))
-    w = x1 - x0
-    h = y1 - y0
-    # poles
-    draw.line([x0 + w * 0.24, y0 + 12, x0 + w * 0.24, y1 - 10],
-              fill=INK, width=3)
-    draw.line([x0 + w * 0.76, y0 + 12, x0 + w * 0.76, y1 - 10],
-              fill=INK, width=3)
-    # China: red field, one big + four small gold stars
-    fx, fy = x0 + w * 0.26, y0 + 14
-    fw, fh = w * 0.42, h * 0.42
-    draw.rectangle([fx, fy, fx + fw, fy + fh], fill=(206, 44, 34))
-    draw.ellipse([fx + 6, fy + 6, fx + 16, fy + 16], fill=GOLD)
-    for (sx, sy) in ((0.62, 0.12), (0.74, 0.26), (0.74, 0.44), (0.60, 0.56)):
-        draw.ellipse([fx + sx * fw - 3, fy + sy * fh - 3,
-                      fx + sx * fw + 3, fy + sy * fh + 3], fill=GOLD)
-    # North Korea: blue-white-red-white-blue bands, white disc
-    gx, gy = x0 + w * 0.06, y0 + 14
-    gw, gh = w * 0.42, h * 0.42
-    draw.rectangle([gx, gy, gx + gw, gy + gh], fill=(36, 76, 168))
-    draw.rectangle([gx, gy + gh * 0.18, gx + gw, gy + gh * 0.36],
-                   fill=(255, 255, 255))
-    draw.rectangle([gx, gy + gh * 0.36, gx + gw, gy + gh * 0.64],
-                   fill=(206, 44, 34))
-    draw.rectangle([gx, gy + gh * 0.64, gx + gw, gy + gh * 0.82],
-                   fill=(255, 255, 255))
-    draw.ellipse([gx + gw * 0.32, gy + gh * 0.30, gx + gw * 0.56,
-                  gy + gh * 0.70], fill=(255, 255, 255))
-    draw.ellipse([gx + gw * 0.40, gy + gh * 0.40, gx + gw * 0.48,
-                  gy + gh * 0.60], fill=(206, 44, 34))
-
-
-def globe_panel(draw, x0, y0, x1, y1):
-    """A warming globe: blue sphere, green land, red heat rising."""
-    draw.rectangle([x0, y0, x1, y1], fill=(226, 221, 208))
-    cx = (x0 + x1) / 2
-    cy = (y0 + y1) / 2 + 4
-    r = min(x1 - x0, y1 - y0) / 2 - 10
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=OCEAN)
-    draw.ellipse([cx - r * 0.55, cy - r * 0.60, cx + r * 0.25, cy - r * 0.05],
-                 fill=LEAF)
-    draw.ellipse([cx - r * 0.28, cy + r * 0.12, cx + r * 0.58, cy + r * 0.60],
-                 fill=LEAF)
-    # three heat wisps rising off the top
-    for k in range(3):
-        wx = cx - r * 0.6 + k * (r * 0.6)
-        top = cy - r - 24
-        wave = [(wx + 7 * math.sin((yy - top) / 5.0), yy)
-                for yy in range(int(top), int(cy - r - 2))]
-        draw.line(wave, fill=SCARLET, width=4)
-
-
-def card(draw, x0, y0, x1, y1, kicker, headline, deck, art):
-    """One tall story card: drawn scene on top, kicker, headline, deck."""
-    draw.rectangle([x0, y0, x1, y1], outline=RULE, width=2)
-    art_h = 100
-    draw.rectangle([x0 + 2, y0 + 2, x1 - 2, y0 + art_h], fill=CARD_FILL)
-    art(draw, x0 + 2, y0 + 2, x1 - 2, y0 + art_h)
-    pad = 12
-    tx = x0 + pad
-    tw = x1 - x0 - pad * 2
-    kick_f = TYPE.get("sans_b", 15)
-    kick = kicker
-    while draw.textlength(kick, font=kick_f) > tw and len(kick) > 4:
-        kick = kick[:-1]
-    draw.text((tx, y0 + art_h + 10), kick, font=kick_f, fill=SCARLET)
-    head_f = TYPE.get("serif_b", 22)
-    yy = y0 + art_h + 32
-    for line in wrap(draw, headline, head_f, tw)[:2]:
-        draw.text((tx, yy), line, font=head_f, fill=INK)
-        yy += 27
-    deck_f = TYPE.get("sans", 15)
-    for line in wrap(draw, deck, deck_f, tw)[:3]:
-        draw.text((tx, yy), line, font=deck_f, fill=FADED)
-        yy += 19
-
-
-def main():
-    img = Image.new("RGB", (SIDE, SIDE), PAPER)
-    draw = ImageDraw.Draw(img)
-    right = SIDE - EDGE
-    left = EDGE
-
-    # ---- masthead ----
-    centred(draw, left, right, 14, "THE WORLD",
-            TYPE.get("serif_b", 80), INK)
-    draw.line([left, 112, right, 112], fill=RULE, width=3)
-    centred(draw, left, right, 122, "SATURDAY  ·  5 DECEMBER 2026",
-            TYPE.get("sans_b", 32), SCARLET)
-    draw.line([left, 168, right, 168], fill=RULE, width=3)
-    centred(draw, left, right, 178, "One day's world news, in one image",
-            TYPE.get("sans", 19), FADED)
-
-    # ---- lead panel: full width ----
-    lead_top = 216
-    lead_bottom = 536
-    draw.rectangle([left, lead_top, right, lead_bottom],
-                   outline=RULE, width=2)
-    night_facility(draw, left + 2, lead_top + 2, right - 2, lead_top + 182)
-    draw.text((left + 14, lead_top + 194), "RUSSIA  ·  LEAD STORY",
-              font=TYPE.get("sans_b", 20), fill=SCARLET)
-    head = TYPE.get("serif_b", 40)
-    for i, line in enumerate(wrap(draw, "Blast kills 5 at nuclear centre",
-                                  head, right - left - 28)):
-        draw.text((left + 14, lead_top + 222 + i * 48), line,
-                  font=head, fill=INK)
-    deck_f = TYPE.get("sans", 20)
-    deck_lines = wrap(
-        draw,
-        "Munitions blast at Sarov, Russia's top nuclear research site — "
-        "officials say there is no radiation risk.",
-        deck_f, right - left - 28)
-    yy = lead_top + 274
-    for line in deck_lines:
-        draw.text((left + 14, yy), line, font=deck_f, fill=FADED)
-        yy += 26
-
-    # ---- four story cards ----
-    row_top = 552
-    row_bottom = 852
-    card_w = (right - left - GAP * 3) // 4
-    stories = [
-        ("UKRAINE", "Strikes kill 25 in Kyiv",
-         "Russian strikes hit Kyiv; the German embassy is damaged.",
-         mini_skyline),
-        ("INDONESIA · PAPUA", "Riots over self-rule kill 62",
-         "Unrest in Papua leaves 62 dead, police say, in the "
-         "worst violence in years.",
-         flame_panel),
-        ("EAST ASIA", "Kim ends China state visit",
-         "Kim Jong Un returns to Pyongyang after talks with Xi "
-         "Jinping; ties to tighten.",
-         flags_panel),
-        ("CLIMATE · UN", "Strongest El Nino on record",
-         "UN: the record El Nino persists into 2027, prolonging "
-         "extremes.",
-         globe_panel),
-    ]
-    for i, (kick, head_line, deck, art) in enumerate(stories):
-        x0 = left + i * (card_w + GAP)
-        card(draw, x0, row_top, x0 + card_w, row_bottom,
-             kick, head_line, deck, art)
-
-    # ---- ticker ----
-    tick_top = 868
-    tick_bottom = 948
-    draw.rectangle([left, tick_top, right, tick_bottom], fill=STRIP)
-    draw.text((left + 14, tick_top + 10), "ALSO TODAY",
-              font=TYPE.get("sans_b", 20), fill=BLAZE_CORE)
-    ticker = ("Gaza floods swamp camps  ·  RBI lifts repo rate to 6%  ·  "
-              "Wong appeals 10-year sentence")
-    tick_f = TYPE.get("sans", 20)
-    for i, line in enumerate(wrap(draw, ticker, tick_f,
-                                  right - left - 28)):
-        draw.text((left + 14, tick_top + 36 + i * 24), line,
-                  font=tick_f, fill=(240, 236, 226))
-
-    # ---- footer ----
-    centred(draw, left, right, 958,
-            "THE WORLD  ·  SATURDAY 5 DECEMBER 2026  ·  Sarov  ·  Kyiv  ·  "
-            "Papua  ·  Beijing  ·  Geneva",
-            TYPE.get("sans", 16), FADED)
-
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "entry.png")
-    img.save(out, format="PNG", optimize=True)
-    sys_out = os.path.getsize(out)
-    print("wrote %s (%d bytes)" % (out, sys_out))
+def build():
+    folder = os.path.dirname(os.path.abspath(__file__))
+    target = os.path.join(folder, "entry.png")
+    size = Page().render(target)
+    print("wrote %s (%d bytes)" % (target, size))
 
 
 if __name__ == "__main__":
-    main()
+    build()

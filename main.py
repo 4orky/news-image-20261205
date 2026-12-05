@@ -14,11 +14,7 @@ Running the program twice therefore yields the same bytes twice, which
 is the whole point of freezing the page in the first place.
 """
 
-import hashlib
-import os
-import struct
-import sys
-import zlib
+import hashlib, os, struct, sys, zlib
 
 PAGE_NAME = "entry.png"
 EXPECTED_EDGE = 1024
@@ -88,5 +84,5 @@ def main(argv):
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+if __name__ in ("__main__",):
+    raise SystemExit(main(sys.argv[1:]))

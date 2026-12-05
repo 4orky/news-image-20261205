@@ -13,11 +13,11 @@ items, and a one-line footer.  Everything is drawn with Pillow from
 fixed coordinates: no clock, no randomness, no network.
 """
 
-import glob
-import math
-import os
+import glob, math, os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image as _Image, ImageDraw as _Draw, ImageFont as _Font
+
+Image, ImageDraw, ImageFont = _Image, _Draw, _Font
 
 CANVAS = 1024
 MARGIN = 40
@@ -301,17 +301,17 @@ class Page:
         width = (INNER_W - gap * 3) // 4
         stories = (
             ("UKRAINE", "Strikes kill 25 in Kyiv",
-             "Russian strikes hit Kyiv; the German embassy is damaged.",
-             self.scene_kyiv),
+             "Russian strikes hit Kyiv; the German embassy "
+             "is damaged.", self.scene_kyiv),
             ("INDONESIA · PAPUA", "Riots over self-rule kill 62",
-             "Unrest in Papua leaves 62 dead, police say, in the "
-             "worst violence in years.", self.scene_papua),
+             "Unrest in Papua leaves 62 dead, police say, "
+             "in the worst violence in years.", self.scene_papua),
             ("EAST ASIA", "Kim ends China state visit",
-             "Kim Jong Un returns to Pyongyang after talks with Xi "
-             "Jinping; ties to tighten.", self.scene_flags),
+             "Kim Jong Un returns to Pyongyang after talks "
+             "with Xi Jinping; ties to tighten.", self.scene_flags),
             ("CLIMATE · UN", "Strongest El Nino on record",
-             "UN: the record El Nino persists into 2027, prolonging "
-             "extremes.", self.scene_globe),
+             "UN: the record El Nino persists into 2027, "
+             "prolonging extremes.", self.scene_globe),
         )
         for i, (kicker, headline, deck, scene) in enumerate(stories):
             x0 = MARGIN + i * (width + gap)
@@ -382,5 +382,4 @@ def build():
     print("wrote %s (%d bytes)" % (target, size))
 
 
-if __name__ == "__main__":
-    build()
+if __name__ in ("__main__",): build()

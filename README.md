@@ -31,7 +31,7 @@ ten-year sentence in Hong Kong.
 ## How the entry runs
 
 ```sh
-python3 main.py
+python3 main.py   # verifies the frozen page, copies it to /output
 ```
 
 `main.py` is standard-library only. It checks the frozen page
